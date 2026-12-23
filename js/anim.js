@@ -2,7 +2,7 @@
 // and a live procedural layer on top: looking at things, ears, tail, eyelids, carrying toys, and the small
 // body overlays play needs (head shakes in tug, a nose nudge, a rear-end wiggle, leaning into a hand).
 import * as THREE from 'three';
-import { damp, clamp } from './state.js';
+import { damp, clamp, MODEL } from './state.js';
 
 // Ear expressions, as total angles in radians over the three ear bones: [forward, outward, swivel] for the
 // left and the right ear (forward < 0 lays the ear back; swivel > 0 turns its opening out to the side).
@@ -23,17 +23,44 @@ const EAR_SHARE = [0.6, 0.28, 0.12], EAR_SHARE_FWD = [0.36, 0.4, 0.24];   // how
 
 const ONESHOT = new Set(['Roll to back', 'Roll off back', 'Roll over', 'Rear up', 'Give paw', 'Stretch', 'Shake off', 'Jump', 'Land', 'Bark', 'Pounce', 'Hop', 'Look back']);
 
+// A model may lack a clip (Saki v1 has none of the newer ones). play() then uses the first of these it does have,
+// and after them Idle, then any clip at all: a missing clip never throws and never leaves her frozen.
+export const FALLBACK = {
+  'Crawl': ['Sniff', 'Walk'], 'Climb': ['Jump', 'Rear up'], 'Dig': ['Sniff', 'Scratch'], 'Pounce': ['Jump', 'Play bow'], 'Hop': ['Jump'],
+  'Paw face': ['Scratch', 'Paw ask'], 'Look back': ['Head tilt'], 'Spin': ['Roll over', 'Happy wag'], 'Howl': ['Bark'], 'Speak': ['Bark'],
+  'Run': ['Trot', 'Walk'], 'Trot': ['Run', 'Walk'], 'Walk': ['Trot', 'Run'], 'Land': ['Jump'], 'Fall': ['Carried', 'Jump'], 'Carried': ['Fall'],
+  'Sit': ['Beg', 'Lie down'], 'Lie down': ['Nap', 'Sit'], 'Nap': ['Sleep side', 'Lie down'], 'Sleep side': ['Nap', 'Lie down'],
+  'Belly up': ['Belly rub', 'Sleep side', 'Lie down'], 'Belly rub': ['Belly up', 'Lie down'], 'Roll to back': ['Roll over', 'Lie down'], 'Roll off back': ['Roll over'], 'Roll over': ['Lie down'],
+  'Beg': ['Rear up', 'Sit'], 'Rear up': ['Beg', 'Jump'], 'At glass': ['Rear up', 'Beg', 'Sit'], 'Paw ask': ['Give paw', 'At glass', 'Sit'], 'Give paw': ['Paw ask', 'Sit'],
+  'Eat': ['Sniff', 'Drink'], 'Drink': ['Sniff', 'Eat'], 'Sniff': ['Eat'], 'Play bow': ['Stretch', 'Happy wag'], 'Stretch': ['Play bow'], 'Shake off': ['Happy wag'],
+  'Scratch': ['Sit'], 'Bark': ['Pant'], 'Pant': ['Happy wag'], 'Happy wag': ['Pant'], 'Head tilt': ['Idle'],
+};
+const SLOW = ['ears', 'wag', 'eyes', 'lean', 'tilt'], QUICK = ['shake', 'wiggle', 'press'];
+const GAITS = { Walk: 1, Trot: 1, Run: 1, Crawl: 0.5 };       // clips that get the footfall bob, and how much of it
+// runtime feel of a model (its registry "anim" block); these defaults are Saki v1
+const FEEL = { timeScale: 1, blend: 1, stepFps: 0, bounce: 0, energy: 1 };
+
 export class Anim {
   constructor(model) {
     this.m = model;
+    // feel: timeScale = clip speed, blend = scale on cross-fade times, stepFps = stop-motion pose rate (0 = smooth),
+    // bounce = extra bob on footfalls, energy = how lively she is (the brain reads anim.energy)
+    const F = this.feel = { ...FEEL, ...(MODEL.anim || {}), ...(model.feel || {}) };
+    for (const k of Object.keys(FEEL)) if (!Number.isFinite(+F[k])) F[k] = FEEL[k];
+    F.timeScale = clamp(+F.timeScale, 0.4, 2); F.blend = clamp(+F.blend, 0, 3); F.stepFps = F.stepFps > 0 ? clamp(+F.stepFps, 4, 30) : 0; F.bounce = clamp(+F.bounce, 0, 2);
+    this.energy = clamp(+F.energy, 0.3, 2);
     this.mixer = new THREE.AnimationMixer(model.root);
+    this.mixer.timeScale = F.timeScale;
     this.clips = {};
     for (const c of model.clips) this.clips[c.name] = c;
     const jump = this.clips['Jump'];
-    if (jump) this.clips['Land'] = THREE.AnimationUtils.subclip(jump, 'Land', 22, 36, 30);
+    if (jump && !this.clips['Land']) this.clips['Land'] = THREE.AnimationUtils.subclip(jump, 'Land', 22, 36, 30);
+    this.resolved = {};        // asked-for clip name -> the clip that plays for it
     this.actions = {};
     this.base = null; this.baseName = '';
     this.waiting = new Map();
+    this.live = [];            // body clips heard now: { a, w: weight, s: weight when the running fade began }
+    this.fadeU = 1; this.fadeT = 0; this.twins = new Map();
     this.mixer.addEventListener('finished', (e) => {
       const w = this.waiting.get(e.action); if (w) { this.waiting.delete(e.action); w(); }
     });
@@ -64,32 +91,93 @@ export class Anim {
     this.nextBlink = 2;
     this.blinkT = -1;
     this.sacT = 0; this.sac = [0, 0]; this.ex = 0; this.ey = 0;
-    this.sp = { prev: null, v: new THREE.Vector3(), s: new THREE.Vector3(), sv: new THREE.Vector3() };
+    this.sp = { has: false, prev: new THREE.Vector3(), now: new THREE.Vector3(), acc: new THREE.Vector3(), v: new THREE.Vector3(), s: new THREE.Vector3(), sv: new THREE.Vector3() };
     this.sway = new THREE.Vector3();
+    // stop-motion (stepFps): the whole pose is worked out at that rate and held in between
+    const sk = model.body && model.body.skeleton ? model.body.skeleton.bones : [];
+    const snap = () => sk.map(b => ({ b, p: b.position.clone(), q: b.quaternion.clone(), s: b.scale.clone() }));
+    this.hold = F.stepFps > 0 ? { acc: 0, now: true, mix: snap(), out: snap() } : null;
+    // footfall bob (bounce): how high each paw sits when she stands, to tell when one is off the ground
+    this.paws = ['fpaw_L', 'fpaw_R', 'hpaw_L', 'hpaw_R'].map(n => B[n]).filter(Boolean);
+    this.bob = { w: 0, y: 0, rest: null };
+    if (F.bounce > 0 && this.paws.length) {
+      model.root.updateMatrixWorld(true);
+      const ry = model.root.getWorldPosition(new THREE.Vector3()).y;
+      this.bob.rest = this.paws.map(b => b.getWorldPosition(new THREE.Vector3()).y - ry);
+    }
   }
+  // the clip that plays when `name` is asked for: itself, or the nearest thing this model has (see FALLBACK)
+  clipFor(name) {
+    if (name in this.resolved) return this.resolved[name];
+    let c = this.clips[name] || null;
+    if (!c) for (const alt of FALLBACK[name] || []) if (this.clips[alt]) { c = this.clips[alt]; break; }
+    if (!c) c = this.clips['Idle'] || Object.values(this.clips).find(x => !x.name.startsWith('+')) || null;
+    return (this.resolved[name] = c);
+  }
+  has(name) { return !!this.clips[name]; }
   action(name) {
     if (!this.actions[name]) {
-      const c = this.clips[name]; if (!c) return null;
-      this.actions[name] = this.mixer.clipAction(c);
+      const c = this.clipFor(name); if (!c) return null;
+      this.actions[name] = this.mixer.clipAction(c);     // a stand-in clip shares its action with its own name
     }
     return this.actions[name];
   }
   // play a body clip; resolves when a one-shot ends (or after the fade for loops)
   play(name, { fade = 0.35, timeScale = 1, once = ONESHOT.has(name), restart = false } = {}) {
-    const a = this.action(name);
+    let a = this.action(name);
     if (!a) return Promise.resolve();
-    if (a === this.base && !restart && !once) { a.timeScale = timeScale; return Promise.resolve(); }
-    const prev = this.base;
-    a.reset(); a.timeScale = timeScale; a.enabled = true;
+    if (this.base && this.base.getClip() === a.getClip() && !restart && !once && this.base.loop === THREE.LoopRepeat) a = this.base;
+    if (a === this.base && !restart && !once) { a.timeScale = timeScale; this.baseName = name; return Promise.resolve(); }
+    fade *= this.feel.blend;
+    // The weights are ours, not three's fades: whatever is heard now fades from the weight it really has, so a clip
+    // that starts in the middle of a fade never jumps. A loop still heard keeps its place in the clip.
+    let e = this.live.find(l => l.a === a);
+    if (e && (once || restart) && fade > 0 && e.w > 0.01) { a = this.twin(a); e = this.live.find(l => l.a === a); }    // the same move again: a second copy fades in over the first
+    if (!e) { e = { a, w: this.live.length ? 0 : 1, s: 0 }; this.live.push(e); a.reset(); }
+    else if (once || restart) a.reset();
+    for (const l of this.live) l.s = l.w;
+    this.fadeU = 0; this.fadeT = fade;                   // blend 0 gives a hard cut
+    a.timeScale = timeScale; a.enabled = true; a.paused = false;
     a.setLoop(once ? THREE.LoopOnce : THREE.LoopRepeat, Infinity); a.clampWhenFinished = once;
-    a.setEffectiveWeight(1); a.play();
-    if (prev && prev !== a) a.crossFadeFrom(prev, fade, false);
+    a.setEffectiveWeight(e.w); a.play();
     this.base = a; this.baseName = name;
+    if (this.hold) this.hold.now = true;                 // a new move shows on the very next frame
     if (once) return new Promise(res => this.waiting.set(a, res));
     return new Promise(res => setTimeout(res, fade * 1000));
   }
+  // a second action on the same clip
+  twin(a) {
+    let t = this.twins.get(a);
+    if (!t) { const c = a.getClip().clone(); c.name = a.getClip().name; t = this.mixer.clipAction(c); this.twins.set(a, t); this.twins.set(t, a); }
+    return t;
+  }
+  // move the weights of the running cross-fade; they always add up to 1
+  updateFade(dt) {
+    if (this.fadeU >= 1) return;
+    this.fadeU = this.fadeT > 0 ? Math.min(1, this.fadeU + dt * this.mixer.timeScale / this.fadeT) : 1;
+    const L = this.live, u = this.fadeU;
+    for (let i = L.length - 1; i >= 0; i--) {
+      const l = L[i];
+      l.w = l.a === this.base ? l.s + (1 - l.s) * u : l.s * (1 - u);
+      if (l.w <= 0 && l.a !== this.base) { this.waiting.delete(l.a); l.a.stop(); L.splice(i, 1); } else l.a.setEffectiveWeight(l.w);
+    }
+  }
+  // how much is going on, for the frame rate: 2 = the body is changing pose, 1 = ears, tail or face, 0 = only breathing
+  get lively() {
+    const b = this.base, P = this.p;
+    if (this.fadeU < 1 || (b && b.loop === THREE.LoopOnce && !b.paused) || P.shake > 0.02 || P.wiggle > 0.02 || this.nudgeT >= 0) return 2;
+    if (this.blinkT >= 0 || P.wag > 0.03 || Math.abs(P.jaw - P.jawT) > 0.01) return 1;
+    for (const x of this.ear.v) if (x > 0.5 || x < -0.5) return 1;
+    for (const k in this.overlays) if (this.overlays[k].isRunning()) return 1;
+    return 0;
+  }
   setSpeed(ts) { if (this.base) this.base.timeScale = ts; }
-  baseTime() { return this.base ? this.base.time : 0; }
+  // where the body clip is, in clip seconds; smooth even when the pose itself is held (stop-motion)
+  baseTime() {
+    if (!this.base) return 0;
+    if (!this.hold) return this.base.time;
+    return Math.min(this.base.time + Math.min(this.hold.acc, 1 / this.feel.stepFps) * this.base.timeScale * this.mixer.timeScale, this.base.getClip().duration);
+  }
   overlay(name) {
     const a = this.overlays[name]; if (!a) return;
     a.reset(); a.setEffectiveWeight(1); a.play();
@@ -150,7 +238,7 @@ export class Anim {
     }
     // legacy scalar from mood({ears}): > 0 back and out, < 0 perked
     const leg = P.ears, legF = leg > 0 ? -0.62 * leg : -0.36 * leg, legO = leg > 0 ? 0.42 * leg : 0.15 * leg;
-    const n = dt > 0.022 ? 2 : 1, h = dt / n;
+    const n = this.hold ? Math.max(1, Math.ceil(dt / 0.022)) : dt > 0.022 ? 2 : 1, h = dt / n;   // long stop-motion steps are cut up, so the springs stay stable
     for (let it = 0; it < n; it++) {
       for (let s = 0; s < 2; s++) {
         const o = s * 9, side = s === 0 ? 1 : -1;
@@ -187,18 +275,29 @@ export class Anim {
     E.alert = al * 0.5;     // > 0 ears forward: lifts the brows
   }
   update(dt, opts) {
+    const H = this.hold, F = this.feel;
+    if (H) {
+      // stop-motion: between pose steps every bone keeps the held pose (whatever else wrote to it since)
+      H.acc += dt;
+      if (!H.now && H.acc + 1e-5 < 1 / F.stepFps) { for (const o of H.out) { o.b.position.copy(o.p); o.b.quaternion.copy(o.q); o.b.scale.copy(o.s); } return; }
+      dt = Math.min(H.acc, 0.25); H.acc = 0; H.now = false;
+      for (const o of H.mix) { o.b.position.copy(o.p); o.b.quaternion.copy(o.q); o.b.scale.copy(o.s); }
+    }
     // put back exactly what the mixer wrote last frame: it only rewrites values that changed, so resetting
     // bones to rest here would leave any held pose (or a repeated value) at rest for that frame
     for (const [b, q] of this.rest) { const m = this.mixed.get(b); b.quaternion.copy(m || q); }
-    for (const mesh of this.m.meshes) { const inf = mesh.morphTargetInfluences; if (inf && inf.length) inf[0] = this.mixedMorph.get(mesh) ?? 0; }
+    for (const mesh of this.m.meshes) { const inf = mesh.morphTargetInfluences, bi = mesh.userData.blink ?? 0; if (inf && inf.length > bi) inf[bi] = this.mixedMorph.get(mesh) ?? 0; }
+    this.updateFade(dt);
     this.mixer.update(dt);
     for (const [b] of this.rest) { let m = this.mixed.get(b); if (!m) { m = new THREE.Quaternion(); this.mixed.set(b, m); } m.copy(b.quaternion); }
-    for (const mesh of this.m.meshes) { const inf = mesh.morphTargetInfluences; if (inf && inf.length) this.mixedMorph.set(mesh, inf[0]); }
+    for (const mesh of this.m.meshes) { const inf = mesh.morphTargetInfluences, bi = mesh.userData.blink ?? 0; if (inf && inf.length > bi) this.mixedMorph.set(mesh, inf[bi]); }
+    if (H) for (const o of H.mix) { o.p.copy(o.b.position); o.q.copy(o.b.quaternion); o.s.copy(o.b.scale); }
+    this.updateBob(dt);
     const L = this.look, P = this.p, T = this.t;
     L.w = damp(L.w, L.tW, 5, dt);
     L.yaw = damp(L.yaw, L.tYaw, 6, dt); L.pitch = damp(L.pitch, L.tPitch, 6, dt);
-    for (const k of ['ears', 'wag', 'eyes', 'lean', 'tilt']) P[k] = damp(P[k], T[k], k === 'eyes' ? 4 : 3, dt);
-    for (const k of ['shake', 'wiggle', 'press']) P[k] = damp(P[k], T[k], k === 'press' ? 3.5 : 8, dt);
+    for (const k of SLOW) P[k] = damp(P[k], T[k], k === 'eyes' ? 4 : 3, dt);
+    for (const k of QUICK) P[k] = damp(P[k], T[k], k === 'press' ? 3.5 : 8, dt);
     const B = this.B;
     const q = this.tmp.q, e = this.tmp.e;
     const addRot = (bone, x, y, z) => {
@@ -245,7 +344,8 @@ export class Anim {
       if (this.nextBlink <= 0) { this.blinkT = 0; this.nextBlink = 2.2 + Math.random() * 4.5 + (Math.random() < 0.15 ? -2 : 0); }
     }
     let bl = 0;
-    if (this.blinkT >= 0) { this.blinkT += dt; const u = this.blinkT / 0.17; bl = u < 1 ? Math.sin(Math.PI * u) : 0; if (u >= 1) this.blinkT = -1; }
+    const blinkDur = H ? Math.max(0.17, 2.2 / F.stepFps) : 0.17;      // in stop-motion a blink lasts at least two pose steps, so it is never skipped
+    if (this.blinkT >= 0) { this.blinkT += dt; const u = this.blinkT / blinkDur; bl = u < 1 ? Math.sin(Math.PI * u) : 0; if (u >= 1) this.blinkT = -1; }
     // eyes lead the head toward what she looks at, with small saccades
     this.sacT -= dt;
     if (this.sacT <= 0) { this.sacT = 0.5 + Math.random() * 2.4; this.sac = [(Math.random() - 0.5) * 0.14, (Math.random() - 0.5) * 0.08]; }
@@ -258,15 +358,17 @@ export class Anim {
     // cheeks puff a little when the mouth opens (panting, barking)
     if (B.jaw) { const jo = Math.max(0, 2 * Math.acos(Math.min(1, Math.abs(B.jaw.quaternion.w)))); addRot(B.cheek_L, -jo * 0.25, 0, 0); addRot(B.cheek_R, -jo * 0.25, 0, 0); }
     // secondary motion: ruff, britches, ear tips and tail tip lag behind the body's acceleration
-    const sp = this.sp, wp = this.m.root.getWorldPosition(new THREE.Vector3());
-    if (sp.prev && dt > 0) {
-      const v = wp.clone().sub(sp.prev).divideScalar(dt);
-      const acc = v.clone().sub(sp.v).divideScalar(dt).clampLength(0, 30); sp.v.copy(v);
-      const k = 90, c = 9;
-      sp.sv.addScaledVector(sp.s, -k * dt).addScaledVector(sp.sv, -c * dt).addScaledVector(acc, -0.018 * dt * k * 0.1);
-      sp.s.addScaledVector(sp.sv, dt).clampLength(0, 0.35);
+    const sp = this.sp, wp = this.m.root.getWorldPosition(this.tmp.v);
+    if (sp.has && dt > 0) {
+      const v = sp.now.copy(wp).sub(sp.prev).divideScalar(dt);
+      const acc = sp.acc.copy(v).sub(sp.v).divideScalar(dt).clampLength(0, 30); sp.v.copy(v);
+      const k = 90, c = 9, n = H ? Math.max(1, Math.ceil(dt / 0.034)) : 1, h = dt / n;
+      for (let i = 0; i < n; i++) {
+        sp.sv.addScaledVector(sp.s, -k * h).addScaledVector(sp.sv, -c * h).addScaledVector(acc, -0.018 * h * k * 0.1);
+        sp.s.addScaledVector(sp.sv, h).clampLength(0, 0.35);
+      }
     }
-    sp.prev = wp;
+    sp.prev.copy(wp); sp.has = true;
     const sx = sp.s.x, sy = sp.s.y, sz = sp.s.z;
     addRot(B.ruff, sz * 0.8 - sy * 0.4, 0, -sx * 0.6);
     addRot(B.britch_L, sz * 0.9 - sy * 0.6, 0, -sx * 0.5); addRot(B.britch_R, sz * 0.9 - sy * 0.6, 0, -sx * 0.5);
@@ -274,8 +376,24 @@ export class Anim {
     addRot(B.tail7, sz * 0.8, 0, -sx * 0.8); addRot(B.tail8, sz * 1.0, 0, -sx * 1.0);
     this.sway.set(sx, sy, sz).multiplyScalar(1.5);
     const lid = Math.max(bl, P.eyes);
-    for (const mesh of this.m.meshes) {
-      const inf = mesh.morphTargetInfluences; if (inf && inf.length) inf[0] = Math.max(inf[0], lid);
+    for (const mesh of this.m.meshes) {      // every mesh with a Blink morph; a model with none simply doesn't blink
+      const inf = mesh.morphTargetInfluences, bi = mesh.userData.blink ?? 0; if (inf && inf.length > bi) inf[bi] = Math.max(inf[bi], lid);
     }
+    if (H) for (const o of H.out) { o.p.copy(o.b.position); o.q.copy(o.b.quaternion); o.s.copy(o.b.scale); }
+  }
+  // bounce: the whole body lifts while paws are off the ground in a gait and comes down on each footfall
+  updateBob(dt) {
+    const bob = this.bob, root = this.m.root;
+    if (!bob.rest) return;
+    const g = GAITS[this.baseName] || 0;
+    bob.w = damp(bob.w, g, g ? 8 : 12, dt);
+    let lift = 0;
+    if (bob.w > 0.002) {
+      const T = this.tmp, gy = root.getWorldPosition(T.a).y;
+      for (let i = 0; i < this.paws.length; i++) lift += Math.max(0, this.paws[i].getWorldPosition(T.v).y - gy - bob.rest[i] - 0.004);
+      lift = Math.min(0.06, lift / this.paws.length);
+    }
+    bob.y = damp(bob.y, this.feel.bounce * 1.7 * lift * bob.w, 26, dt);
+    if (bob.y > 1e-5 || root.position.y !== 0) root.position.y = bob.y > 1e-5 ? bob.y : 0;
   }
 }

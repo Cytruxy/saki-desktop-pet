@@ -1,6 +1,6 @@
 // The tank: the floor (top of the taskbar), window tops Saki can stand on, props, and paw prints on the glass.
 import * as THREE from 'three';
-import { S, wx, wy, Wm, Hm, clamp, rand, damp, log } from './state.js';
+import { S, MODEL, LIFT_PX, wx, wy, Wm, Hm, clamp, rand, damp, log } from './state.js';
 import { makeMapper, screenRects } from './desk.js';
 
 export const floor = { id: 'floor', hwnd: 0, y: 0, x0: 0, x1: 10, floor: true };
@@ -8,6 +8,8 @@ S.surfaces = [floor];
 export const winRects = new Map();           // hwnd -> {x0,y0,x1,y1} in CSS px (last snapshot)
 export let fullscreenHere = false;
 export let fullscreenWin = null;
+export let front = null;                     // the app window you are working in: { h, x0, y0, x1, y1 } in page px
+export const events = [];                    // what just changed among the windows, for her to notice: { x, y } in page px
 let lastFg = null;
 const SKIP_CLASS = new Set(['Progman', 'WorkerW', 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd', 'NotifyIconOverflowWindow',
   'Windows.UI.Core.CoreWindow', 'TopLevelWindowForOverflowXamlIsland', 'XamlExplorerHostIslandWindow', 'ForegroundStaging', 'MultitaskingViewFrame']);
@@ -30,48 +32,78 @@ export function syncFloor() {
   S.surfaces = [floor, ...ledges, ...(S.surfaces || []).filter(s => !s.floor && !s.screen)];
 }
 
+// Low windows she crawls under and windows standing on the floor she can slip behind (see findZones).
+// Each: { kind: 'crawl' | 'hide', surf, hwnd, x0, x1 (m), gap (m), rect (page px: what hides her while she is there) }
+export let zones = [];
+export let fullscreenDisp = null;            // the screen whose front window is a full-screen app, whichever screen that is
+let demo = [];                               // practice windows in the browser preview, page px: { h, x0, y0, x1, y1, title }
+export const demoWindows = () => demo;
+export function setDemoWindows(list) { demo = list || []; return S.mode !== 'desktop' ? build(demo.map(w => ({ fl: 0, cls: 'demo', ...w }))) : null; }
+
 export function ingestWindows(snap) {
   if (!S.display) return { moved: new Map() };
   const map = makeMapper(snap);
   const wins = [];
-  fullscreenHere = false; fullscreenWin = null;
-  if (snap.fg !== lastFg) {
+  fullscreenHere = false; fullscreenWin = null; fullscreenDisp = null;
+  const fgNew = snap.fg !== lastFg;
+  if (fgNew) {
     lastFg = snap.fg;
     const f = snap.wins.find(w => w[0] === snap.fg);
-    log('foreground', f ? [f[0], f[6], f[7], f[5], ...map.toCss(f[1], f[2]).map(Math.round), ...map.toCss(f[3], f[4]).map(Math.round)] : snap.fg);
+    log('foreground', f ? [f[0], f[7], f[5], ...map.toCss(f[1], f[2]).map(Math.round), ...map.toCss(f[3], f[4]).map(Math.round)] : snap.fg);
   }
   for (const w of snap.wins) {
     const [h, L, T, R, B, fl, title, cls] = w;
     if (fl & 1) continue;
-    if (SKIP_CLASS.has(cls)) continue;
+    if (SKIP_CLASS.has(cls) || (fl & 128)) continue;                       // (128: the mouse goes right through it, an on-screen display or a dimmer)
     const [x0, y0] = map.toCss(L, T), [x1, y1] = map.toCss(R, B, L + 2, T + 2);
     const coversUs = Math.abs(x0) < 12 && Math.abs(y0) < 12 && Math.abs(x1 - S.W) < 12 && Math.abs(y1 - S.H) < 12;
     // right after you press on Saki, the window in front that covers this screen is ours: remember it
-    if ((fl & 32) && coversUs && performance.now() - S.lastTouch < 2500 && S.ownHwnd !== h) { S.ownHwnd = h; log('learned own window', h, title, cls, fl); }
+    // (only an always-on-top or see-through window: a maximised app under her is not her overlay)
+    if ((fl & 32) && (fl & (8 | 64)) && !(fl & 2) && coversUs && performance.now() - S.lastTouch < 2500 && S.ownHwnd !== h) { S.ownHwnd = h; log('learned own window', h, cls, fl); }
     // our own overlay (and anything sized exactly like it, always on top)
     if (h === S.ownHwnd || ((fl & 8) && coversUs) || ((fl & 8) && title === document.title)) continue;
-    // a full-screen app (game, video) in front on this screen: not a maximized window, not a topmost overlay
+    // a full-screen app (game, video) in front: not a maximized window, not a topmost overlay
     if ((fl & 32) && !(fl & 2) && !(fl & 8) && !(fl & 64)) {   // not maximized, not topmost, not a layered (see-through) window
       const mon = map.monOf(L + 2, T + 2);
-      if (mon && L <= mon.m.L && T <= mon.m.T && R >= mon.m.R && B >= mon.m.B && mon.d.id === S.display.id) { fullscreenHere = true; fullscreenWin = [h, title, cls, fl, Math.round(x0), Math.round(y0), Math.round(x1), Math.round(y1)]; }
+      if (mon && L <= mon.m.L && T <= mon.m.T && R >= mon.m.R && B >= mon.m.B) {
+        fullscreenDisp = mon.d.id;
+        if (mon.d.id === S.display.id) { fullscreenHere = true; fullscreenWin = [h, cls, fl, Math.round(x0), Math.round(y0), Math.round(x1), Math.round(y1)]; }
+      }
     }
+    // a see-through window stretched over a whole screen is an overlay, not something to stand on or hide behind
+    if ((fl & 64) && !(fl & 2) && !(fl & 32)) { const mon = map.monOf(L + 2, T + 2); if (mon && L <= mon.m.L && T <= mon.m.T && R >= mon.m.R && B >= mon.m.B) continue; }
     wins.push({ h, x0, y0, x1, y1, fl, title, cls });
   }
+  const f = wins.find(w => w.h === snap.fg && w.title && !(w.fl & 4));
+  if (snap.fg !== S.ownHwnd) front = f ? { h: f.h, x0: f.x0, y0: f.y0, x1: f.x1, y1: f.y1 } : null;
+  if (f && (fgNew || !winRects.has(f.h)) && winRects.size) events.push({ x: (f.x0 + f.x1) / 2, y: f.y0 + 20 });
+  if (events.length > 4) events.shift();
+  return build(wins);
+}
+// windows (front to back, page px) -> the ledges on their top edges, and the zones under and behind them
+function build(wins) {
   const moved = new Map();
   const segs = [];
-  const minW = 0.3 * S.ppm, headroom = 0.3 * S.ppm;
+  const minW = 0.3 * S.ppm, headroom = MODEL.height * 1.03 * S.ppm;      // room for all of her, standing, between the edge and the top of the screen
+  const rects = screenRects();
   for (let i = 0; i < wins.length; i++) {
     const w = wins[i];
     const prev = winRects.get(w.h);
     if (prev && (prev.x0 !== w.x0 || prev.y0 !== w.y0)) moved.set(w.h, { dx: w.x0 - prev.x0, dy: w.y0 - prev.y0 });
     if (!w.title || (w.fl & 4) || (w.fl & 2)) continue;
     const y = w.y0;
-    if (y < headroom || y > S.H - 24) continue;
-    let iv = [[Math.max(0, w.x0 + 6), Math.min(S.W, w.x1 - 6)]];
+    // only where she would be on a screen standing there: the edge itself, and the room over it for her body
+    // (a window at the very top of a screen with no screen above it would have her standing out of sight)
+    let iv = onScreen(onScreen([[w.x0 + 6, w.x1 - 6]], y + 24, rects), y - headroom, rects);
     for (let j = 0; j < i && iv.length; j++) {
       const o = wins[j];
       if (o.y0 <= y + 1 && o.y1 >= y - 1) iv = subtract(iv, o.x0, o.x1);
-      else if (o.y1 > y - headroom * 0.5 && o.y0 < y) iv = subtract(iv, o.x0 + 30, o.x1 - 30);  // something hangs right above
+    }
+    // something hangs right above the edge, too low even to crawl under
+    for (let j = 0; j < wins.length && iv.length; j++) {
+      const o = wins[j]; if (j === i || (o.fl & 2)) continue;
+      const lowGap = (S.settings.crawl === false ? 0.15 : CRAWL_MIN) * S.ppm;
+      if (o.y1 > y - lowGap && o.y0 < y && o.y1 < y - 1 && (j < i || o.y1 <= y)) iv = subtract(iv, o.x0 + 30, o.x1 - 30);
     }
     iv.forEach(([a, b], k) => { if (b - a >= minW) segs.push({ id: `${w.h}:${k}`, hwnd: w.h, y: wy(y), x0: wx(a), x1: wx(b), title: w.title }); });
   }
@@ -79,7 +111,57 @@ export function ingestWindows(snap) {
   for (const w of wins) winRects.set(w.h, { x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1 });
   syncFloor();
   S.surfaces = S.settings.windows ? [floor, ...ledges, ...segs] : [floor, ...ledges];
+  zones = S.settings.windows && S.settings.crawl !== false ? findZones(wins, S.surfaces) : [];
   return { moved };
+}
+// Nothing is known about the windows any more (the watcher stopped, or "windows" was switched off): no window ledges,
+// nothing to crawl under, and no full-screen app to step aside for (unless the watcher is still telling us: keepFs).
+export function noWindows(keepFs = false) {
+  if (!keepFs) { fullscreenHere = false; fullscreenWin = null; fullscreenDisp = null; }
+  winRects.clear(); zones = [];
+  syncFloor(); S.surfaces = [floor, ...ledges];
+}
+export const CRAWL_MIN = 0.12;               // a gap lower than this is too tight even on her belly
+// For each surface: windows whose lower edge hangs lower than she stands (she crawls under), and, on the floor,
+// windows that stand on it (she can slip behind one and come out the other side).
+function findZones(wins, surfs) {
+  const out = [], ppm = S.ppm, low = MODEL.height * 1.05 * ppm, tight = CRAWL_MIN * ppm;
+  for (const s of surfs) {
+    const sy = S.H - LIFT_PX - s.y * ppm, a = s.x0 * ppm, b = s.x1 * ppm;      // the surface in page px
+    for (let i = 0; i < wins.length; i++) {
+      const w = wins[i];
+      if (w.h === s.hwnd || (w.fl & 2) || (w.fl & 4) || !w.title) continue;    // its own window; a maximised window is the backdrop
+      if (w.x1 <= a + 4 || w.x0 >= b - 4 || w.y0 > sy - low) continue;
+      const gap = sy - w.y1;
+      const kind = gap >= tight && gap < low ? 'crawl' : (s.floor || s.screen) && gap < tight && w.y0 < sy - 0.6 * ppm ? 'hide' : null;
+      if (!kind) continue;
+      // the part of it that shows there: not behind a window in front of it
+      const yl = kind === 'crawl' ? w.y1 - 2 : sy - 4;
+      let iv = [[Math.max(a, w.x0), Math.min(b, w.x1)]];
+      for (let j = 0; j < i && iv.length; j++) { const o = wins[j]; if (o.y0 < yl && o.y1 > yl) iv = subtract(iv, o.x0, o.x1); }
+      for (const [p, q] of iv) {
+        if (q - p < (kind === 'crawl' ? 0.1 : 0.5) * ppm) continue;
+        // to slip behind it she needs the whole window, edge to edge, and not so wide that she is gone for long
+        if (kind === 'hide' && (q - p > 2 * ppm || p > w.x0 + 2 || q < w.x1 - 2)) continue;
+        out.push({ kind, surf: s.id, hwnd: w.h, x0: wx(p), x1: wx(q), gap: Math.max(0, gap) / ppm, rect: { x0: w.x0, y0: w.y0, x1: w.x1, y1: kind === 'crawl' ? w.y1 : Math.max(w.y1, sy + 60) } });
+      }
+    }
+  }
+  return out;
+}
+export function zoneAt(surfId, x, kind = 'crawl', m = 0) { for (const z of zones) if (z.kind === kind && z.surf === surfId && x >= z.x0 - m && x <= z.x1 + m) return z; return null; }
+// the parts of the stretches iv ([a, b] in page px) where a point at height y is on some screen
+function onScreen(iv, y, rects) {
+  const out = [];
+  for (const [a, b] of iv) for (const r of rects) {
+    if (y < r.y || y >= r.y + r.h) continue;
+    const p = Math.max(a, r.x), q = Math.min(b, r.x + r.w);
+    if (q > p) out.push([p, q]);
+  }
+  out.sort((m, n) => m[0] - n[0]);
+  const merged = [];
+  for (const v of out) { const l = merged[merged.length - 1]; if (l && v[0] <= l[1] + 1) l[1] = Math.max(l[1], v[1]); else merged.push(v); }
+  return merged;
 }
 function subtract(iv, a, b) {
   const out = [];
@@ -124,6 +206,26 @@ function bowlMesh(color) {
   const inner = new THREE.Mesh(new THREE.CircleGeometry(0.07, 40), new THREE.MeshStandardMaterial({ color: 0xf1ebe0, roughness: 0.4 }));
   inner.rotation.x = -Math.PI / 2; inner.position.y = 0.0125; m.add(inner);
   return m;
+}
+// her bed: an oval cushion with a padded rim that is open at the front. Its top gives under her: she lies BED.top up.
+export const BED = { rx: 0.4, rz: 0.24, top: 0.022 };
+function bedMesh() {
+  const g = new THREE.Group(), shell = new THREE.MeshStandardMaterial({ color: 0x4b5058, roughness: 0.95 }), pad = new THREE.MeshStandardMaterial({ color: 0xe6dcc8, roughness: 1 });
+  const add = (geo, mat, y = 0) => { const m = new THREE.Mesh(geo, mat); m.position.y = y; m.castShadow = m.receiveShadow = true; g.add(m); return m; };
+  const oval = (pts) => { const q = new THREE.LatheGeometry(pts.map(p => new THREE.Vector2(p[0], p[1])), 56); q.scale(BED.rx, 1, BED.rz); q.computeVertexNormals(); return q; };
+  add(oval([[0, 0], [0.97, 0], [1, 0.008], [0.99, 0.02], [0.93, 0.024]]), shell);
+  add(oval([[0.93, 0.02], [0.86, 0.031], [0.6, 0.03], [0.3, 0.027], [0, 0.026]]), pad);
+  // the rim: round the back and both ends, thinner toward the opening
+  const N = 60, K = 12, a0 = -0.62, a1 = Math.PI + 0.62, pos = [], idx = [];
+  for (let i = 0; i <= N; i++) {
+    const u = i / N, a = a0 + (a1 - a0) * u, r = 0.012 + 0.03 * Math.min(1, Math.sin(Math.PI * u) * 1.6) ** 0.7 * (i === 0 || i === N ? 0 : 1);
+    const cx = Math.cos(a) * (BED.rx - 0.03), cz = -Math.sin(a) * (BED.rz - 0.03), nx = Math.cos(a), nz = -Math.sin(a);
+    for (let k = 0; k <= K; k++) { const t = k / K * Math.PI * 2; pos.push(cx + nx * r * Math.cos(t), 0.018 + r * (0.75 + Math.sin(t)), cz + nz * r * Math.cos(t)); }
+    if (i < N) for (let k = 0; k < K; k++) { const p = i * (K + 1) + k, q = p + K + 1; idx.push(p, p + 1, q, q, p + 1, q + 1); }
+  }
+  const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx); geo.computeVertexNormals();
+  shell.side = THREE.DoubleSide; add(geo, shell);
+  return g;
 }
 // a tug rope: a short chain of points (see stepRope) skinned by one small tube, with a knot near each end
 export const ROPE = { n: 14, len: 0.5, r: 0.0105, sides: 6, stretch: 0.2 };
@@ -224,6 +326,8 @@ export function spawn(type, x, y, z, extra = {}) {
       const w = new THREE.Mesh(new THREE.CircleGeometry(0.072, 40), new THREE.MeshStandardMaterial({ color: 0x8fc3e6, roughness: 0.05, metalness: 0.1, transparent: true, opacity: 0.82 }));
       w.rotation.x = -Math.PI / 2; w.position.y = 0.036; grp.add(w); p.water = w;
     }
+  } else if (type === 'bed') {
+    p.r = BED.rx; grp.add(bedMesh());
   } else if (type === 'treat') {
     p.r = 0.022;
     const mat = new THREE.MeshStandardMaterial({ color: 0xc98d4f, roughness: 0.85 });
@@ -252,7 +356,31 @@ export function spawn(type, x, y, z, extra = {}) {
   props.push(p);
   return p;
 }
-export function remove(p) { p.gone = true; p.obj.parent?.remove(p.obj); const i = props.indexOf(p); if (i >= 0) props.splice(i, 1); }
+export function remove(p) {
+  p.gone = true; p.obj.parent?.remove(p.obj); const i = props.indexOf(p); if (i >= 0) props.splice(i, 1);
+  // give its geometry, materials and textures back to the graphics card
+  p.obj.traverse(o => { if (!o.isMesh) return; o.geometry?.dispose(); for (const m of [].concat(o.material || [])) { m.map?.dispose(); m.dispose(); } if (o.isInstancedMesh) o.dispose(); });
+}
+// One screen at a time: what lies about on a screen stays there while she is on another one, and is back when she is
+const stowed = new Map();
+export function stow(id, keep) {
+  const list = [];
+  for (const p of props.slice()) {
+    if (p === keep || p.gone) continue;
+    if (p.type === 'treat' || p.held) { remove(p); continue; }
+    props.splice(props.indexOf(p), 1); p.obj.parent?.remove(p.obj); list.push(p);
+  }
+  if (id != null) { for (const p of stowed.get(id) || []) if (!list.includes(p)) list.push(p); stowed.set(id, list); }
+}
+export function unstow(id) {
+  const list = stowed.get(id) || []; stowed.delete(id);
+  for (const p of list) {
+    if (find(p.type === 'rope' && p.snake ? 'snake' : p.type)) { remove(p); continue; }      // she brought one along, or you put a new one down
+    const r = p.r || 0.05; p.x = clamp(p.x, r, Wm() - r); p.surf = null; p.rest = false; p.ground = false; p.vx = 0; p.vy = 0;
+    scene3.add(p.obj); props.push(p);
+  }
+}
+export const stowedOn = (id, type) => (stowed.get(id) || []).find(p => p.type === type && !p.gone) || null;
 export function find(type) { return type === 'snake' ? props.find(p => p.type === 'rope' && p.snake && !p.gone) : type === 'rope' ? props.find(p => p.type === 'rope' && !p.snake && !p.gone) : props.find(p => p.type === type && !p.gone); }
 
 export function setKibble(p, amount) {
@@ -277,28 +405,34 @@ export function updateProps(dt, onBounce) {
     }
     if (p.held === 'saki') continue;
     if (p.held === 'user') { p.obj.position.set(p.x, p.y, p.z); continue; }
-    if (p.type === 'food' || p.type === 'water') {
+    if (p.type === 'food' || p.type === 'water' || p.type === 'bed') {
       // bowls stay put; if their window vanished, drop to whatever is below
       const s = surfaceAt(p.x, p.y + 0.01);
-      if (s.y < p.y - 0.005) { p.vy -= G * dt; p.y = Math.max(s.y, p.y + p.vy * dt); if (p.y === s.y) { p.vy = 0; p.surf = s.id; } }
+      if (s.y < p.y - 0.005) { p.vy -= G * dt; p.y = Math.max(s.y, p.y + p.vy * dt); if (p.y === s.y) { onBounce?.(p, -p.vy); p.vy = 0; p.surf = s.id; } }
+      else p.vy = 0;
+      if (p.grow < 1) { p.grow = Math.min(1, p.grow + dt / 0.2); p.obj.scale.setScalar(0.3 + 0.7 * p.grow * (2 - p.grow)); }      // a new bowl comes in over a moment
       p.obj.position.set(p.x, p.y, p.z);
       continue;
     }
     if (p.z !== 0 && !p.rest) p.z += (0 - p.z) * Math.min(1, dt * 1.5);
-    const prevY = p.y;
-    if (!p.rest) p.vy -= G * dt;
+    const prevY = p.y, r = p.r;
+    // ground: it lies or rolls on something. rest: it has stopped there as well.
+    if (p.ground || p.rest) { const s = surfaceAt(p.x, p.y - r + 0.004); if (p.y - r > s.y + 0.003) { p.ground = p.rest = false; } else { p.ground = true; p.vy = 0; } }
+    if (!p.ground) p.vy -= G * dt;
     p.x += p.vx * dt; p.y += p.vy * dt;
-    const r = p.r;
     if (p.x < r) { p.x = r; p.vx = Math.abs(p.vx) * 0.6; onBounce?.(p, Math.abs(p.vx)); }
     if (p.x > Wm() - r) { p.x = Wm() - r; p.vx = -Math.abs(p.vx) * 0.6; onBounce?.(p, Math.abs(p.vx)); }
     if (p.y > Hm() - r) { p.y = Hm() - r; p.vy = -Math.abs(p.vy) * 0.4; }
     // land on the highest surface we fell through
     const s = surfaceAt(p.x, prevY - r + 0.002);
     if (p.y - r <= s.y) {
-      if (p.vy < -0.3) { onBounce?.(p, -p.vy); p.vy = -p.vy * (p.type === 'ball' ? 0.6 : p.type === 'squeaker' ? 0.32 : 0.2); p.vx *= 0.85; p.y = s.y + r; p.rest = false; }
-      else { p.y = s.y + r; p.vy = 0; p.rest = true; p.surf = s.id; p.vx *= Math.exp(-(p.type === 'ball' ? 1.4 : 6) * dt); }
-    } else if (p.rest && p.y - r > s.y + 0.003) p.rest = false;
-    if (p.rest && Math.abs(p.vx) < 0.01) p.vx = 0;
+      if (p.vy < -0.3) { onBounce?.(p, -p.vy); p.vy = -p.vy * (p.type === 'ball' ? 0.6 : p.type === 'squeaker' ? 0.32 : 0.2); p.vx *= 0.85; p.y = s.y + r; p.rest = p.ground = false; }
+      else {
+        p.y = s.y + r; p.vy = 0; p.ground = true; p.surf = s.id; p.vx *= Math.exp(-(p.type === 'ball' ? 1.4 : 6) * dt);
+        if (Math.abs(p.vx) < 0.05) p.vx = damp(p.vx, 0, 12, dt);
+        p.rest = Math.abs(p.vx) < 0.05; if (Math.abs(p.vx) < 0.004) p.vx = 0;
+      }
+    }
     p.obj.position.set(p.x, p.y - (p.type === 'treat' ? r - 0.009 : 0), p.z);
     if (p.spin && p.type === 'ball') p.spin.rotation.z -= p.vx / r * dt;
   }
@@ -429,7 +563,7 @@ function skinRope(p) {
 
 // ---------- paw prints on the glass ----------
 const prints = [];
-let gctx = null, gcan = null;
+let gctx = null, gcan = null, glassOn = true;
 export function initGlass(canvas) { gcan = canvas; gctx = canvas.getContext('2d'); }
 export function stampPaw(x, y, scale = 1, nose = false) {
   prints.push({ x, y, s: scale, t: performance.now(), rot: rand(-0.3, 0.3), nose });
@@ -438,8 +572,17 @@ export function stampPaw(x, y, scale = 1, nose = false) {
 export function drawGlass() {
   if (!gctx) return false;
   const now = performance.now();
+  for (let i = prints.length - 1; i >= 0; i--) if (now - prints[i].t > 9000) prints.splice(i, 1);
+  if (!prints.length) { if (glassOn) { glassOn = false; gcan.style.display = 'none'; gcan.width = gcan.height = 1; } return false; }
+  // the canvas is only as big as the prints on it, on a 64 px grid
   const dpr = Math.min(devicePixelRatio || 1, 2);
-  const v = S.view || { x: 0, y: 0, w: S.W, h: S.H };          // drawn over the same part of the overlay as Saki
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const p of prints) { const r = 26 * p.s; x0 = Math.min(x0, p.x - r); y0 = Math.min(y0, p.y - r); x1 = Math.max(x1, p.x + r); y1 = Math.max(y1, p.y + r); }
+  x0 = Math.floor(x0 / 64) * 64; y0 = Math.floor(y0 / 64) * 64;
+  const v = { x: x0, y: y0, w: Math.max(64, Math.ceil((x1 - x0) / 64) * 64), h: Math.max(64, Math.ceil((y1 - y0) / 64) * 64) };
+  const st = gcan.style, L = v.x + 'px', T = v.y + 'px', W = v.w + 'px', H = v.h + 'px';
+  if (!glassOn) { glassOn = true; st.display = 'block'; }
+  if (st.left !== L || st.top !== T || st.width !== W || st.height !== H) { st.left = L; st.top = T; st.width = W; st.height = H; st.right = st.bottom = 'auto'; }
   if (gcan.width !== Math.round(v.w * dpr) || gcan.height !== Math.round(v.h * dpr)) { gcan.width = Math.round(v.w * dpr); gcan.height = Math.round(v.h * dpr); }
   gctx.setTransform(dpr, 0, 0, dpr, -v.x * dpr, -v.y * dpr);
   gctx.clearRect(v.x, v.y, v.w, v.h);

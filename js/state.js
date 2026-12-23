@@ -1,15 +1,21 @@
 // Shared state for Saki's desktop life.
-export const MODELS = {
-  hd: { height: 0.3901, speeds: { walk: 0.152, trot: 0.543, run: 1.265 }, glassRear: 0.0137, glassSit: 0.2346,
-        eatNose: [0.0, 0.038, 0.163], drinkNose: [0.0, 0.039, 0.148], mouthRest: [0.0, 0.2808, 0.2927] },
-  generic: { height: 0.387, speeds: { walk: 0.152, trot: 0.543, run: 1.265 }, glassRear: 0.02, glassSit: 0.1993,
-        eatNose: [0.0, 0.055, 0.203], drinkNose: [0.0, 0.053, 0.188], mouthRest: [0.0, 0.2992, 0.2893] },
-  sketchfab: { height: 0.3325, speeds: { walk: 0.152, trot: 0.543, run: 1.265 }, glassRear: -0.0193, glassSit: 0.1988,
-        eatNose: [0.0, 0.044, 0.079], drinkNose: [0.0, 0.051, 0.066], mouthRest: [0.0, 0.2467, 0.2313] },
-  classic: { height: 0.456, speeds: { walk: 0.152, trot: 0.543, run: 1.265 }, glassRear: 0.0054, glassSit: 0.2086,
-        eatNose: [0, 0.062, 0.185], drinkNose: [0, 0.063, 0.17], mouthRest: [0, 0.2976, 0.2707] },
-};
-export const MODEL = { ...MODELS.hd };     // set from settings.model at boot (main.js)
+import { MODEL_LIST, DEFAULT_MODEL, modelById } from './models.js';
+
+const KEY = 'saki-desktop-v1';
+// Models come from the registry (js/models.js, written by kit/register.py). MODELS: their constants by id.
+export const MODELS = Object.fromEntries(MODEL_LIST.map(m => [m.id, m.consts]));
+// The model in use, read from the saved settings here because the brain copies its speeds as its module loads.
+// A saved model that is no longer in the registry falls back to Saki v1.
+const savedModel = () => { try { return (JSON.parse(localStorage.getItem(KEY) || 'null') || {}).settings?.model; } catch (e) { return null; } };
+export const ACTIVE = modelById(savedModel());
+const FEEL = { label: '', timeScale: 1, blend: 1, stepFps: 0, bounce: 0, energy: 1, ...(ACTIVE.anim || {}) };
+const scaled = (o, k) => Object.fromEntries(Object.entries(o).map(([g, v]) => [g, v * k]));
+// MODEL: the active model's constants. Ground speeds follow the clip speed (anim.timeScale) so her feet don't slide.
+// MODEL.anim is its runtime feel; MODEL.anim.energy says how lively the brain should be.
+export const MODEL = { ...ACTIVE.consts, speeds: scaled(ACTIVE.consts.speeds, FEEL.timeScale), id: ACTIVE.id, anim: FEEL, look: ACTIVE.look };
+// constants newer models carry and Saki v1 doesn't: estimated from her size and walk
+if (!(MODEL.speeds.crawl > 0)) MODEL.speeds.crawl = MODEL.speeds.walk * 0.6;
+if (!(MODEL.crawlHeight > 0)) MODEL.crawlHeight = MODEL.height * 0.84;
 
 export const DEFAULTS = {
   size: 210,            // standing height on screen in px
@@ -24,11 +30,11 @@ export const DEFAULTS = {
   quality: 'high',      // high | balanced
   scheme: 'light',
   otherSounds: false,
-  model: 'classic',          // hd (Saki HD, made from her photos) | classic (Saki v1, the first model)
-  modelPick: 2,         // bumped when the default model changes, so a saved choice from an older build is reset once
+  model: DEFAULT_MODEL, // a model id from js/models.js (classic = Saki v1)
   toySounds: true,      // squeaks from the squeaky toy and her soft play growls (still follow volume, mute and the bark setting)
   attention: 'sometimes', // how often she paws at the glass for attention: off | rare | sometimes
   ragdoll: true,        // when picked up she hangs and swings; let go or thrown, she tumbles, lies a moment and gets up
+  crawl: true,          // crawl under low windows and slip behind windows that stand on the floor (off: she walks past in front of them)
   barOpacity: 0.9,      // action bar opacity (0.2 to 1); it goes fully solid while the mouse is on it
   barPos: null,         // where the action bar sits: { fx, fy } as fractions of the free space (null = top centre)
   hair: 'on',   // panting, eating, sighs... (barks are separate)      // page colour scheme in the overlay: light | dark | auto
@@ -74,30 +80,96 @@ export const Hm = () => (S.H - LIFT_PX) / S.ppm;
 export const EYE_D = () => 2000 / S.ppm;
 export const GLASS = () => 0.4 * EYE_D();
 
-const KEY = 'saki-desktop-v1';
+// ---------- saved state ----------
+const VERSION = 2;
+const num = (a, b) => (v, d) => { const n = typeof v === 'string' && v.trim() ? +v : v; return typeof n === 'number' && Number.isFinite(n) ? clamp(n, a, b) : d; };
+const oneOf = (...list) => (v, d) => list.includes(v) ? v : d;
+const flag = (v, d) => typeof v === 'boolean' ? v : d;
+const RULES = {
+  size: num(120, 380), volume: num(0, 1), barOpacity: num(0.2, 1),
+  barks: oneOf('off', 'rare', 'sometimes'), attention: oneOf('off', 'rare', 'sometimes'), quality: oneOf('high', 'balanced'),
+  scheme: oneOf('light', 'dark', 'auto'), hair: oneOf('on', 'off'),
+  monitors: (v, d) => (typeof v === 'string' && v) || Number.isFinite(v) ? v : d,
+  barPos: (v) => v && Number.isFinite(v.fx) && Number.isFinite(v.fy) ? v : null,
+};
+// known settings that make no sense go back to their defaults; keys this list doesn't know (newer features) are kept as they are
+export function cleanSettings(o) {
+  const out = o && typeof o === 'object' && !Array.isArray(o) ? { ...o } : {};
+  for (const k of Object.keys(out)) {
+    if (!(k in DEFAULTS) || k === 'model') continue;
+    out[k] = (RULES[k] || (typeof DEFAULTS[k] === 'boolean' ? flag : (v) => v))(out[k], DEFAULTS[k]);
+  }
+  delete out.modelPick;                        // from older builds
+  return out;
+}
+// bring what an older build saved up to date, one version at a time
+function migrate(s) {
+  if (!(s.v >= 2)) { s.props = Array.isArray(s.props) ? s.props : []; s.v = 2; }        // 2: bowls and toys are saved
+  return s;
+}
 export function load() {
+  let raw = null;
   try {
-    const s = JSON.parse(localStorage.getItem(KEY) || 'null');
+    raw = localStorage.getItem(KEY);
+    let s = JSON.parse(raw || 'null');
     if (!s) return null;
-    Object.assign(S.settings, s.settings || {});
-    S.settings.model = 'classic';   // switch everyone to Saki HD once; the settings switch still goes back to v1
-    Object.assign(S.stats, s.stats || {});
+    if (typeof s !== 'object' || Array.isArray(s)) throw new Error('not a saved state');
+    s = migrate(s);
+    Object.assign(S.settings, cleanSettings(s.settings));
+    S.settings.model = ACTIVE.id;                // a saved model that is gone: back to Saki v1
+    for (const [k, v] of Object.entries(s.stats || {})) if (Number.isFinite(v)) S.stats[k] = v;
     if (s.needs) {
-      Object.assign(S.needs, s.needs);
+      for (const k of Object.keys(S.needs)) S.needs[k] = num(0, 1)(s.needs[k], S.needs[k]);
       // time away: gentle needs drift, never below a soft floor
-      const hrs = clamp((Date.now() - (s.at || Date.now())) / 3.6e6, 0, 12);
+      const hrs = clamp((Date.now() - (Number.isFinite(s.at) ? s.at : Date.now())) / 3.6e6, 0, 12);
       decayNeeds(hrs * 3600, true);
       S.needs.energy = clamp(S.needs.energy + hrs * 0.4, 0, 1);   // she rested while you were away
     }
+    waiting = cleanProps(s.props);
     return s;
-  } catch (e) { return null; }
+  } catch (e) {
+    try { if (raw) localStorage.setItem(KEY + '-broken', raw); } catch (x) {}      // kept aside, so starting fresh loses nothing for good
+    return null;
+  }
 }
 let saveT = 0;
 export function save(force) {
   const now = Date.now();
   if (!force && now - saveT < 5000) return;
   saveT = now;
-  try { localStorage.setItem(KEY, JSON.stringify({ settings: S.settings, needs: S.needs, stats: S.stats, at: now, display: S.display?.id })); } catch (e) {}
+  try { localStorage.setItem(KEY, JSON.stringify({ v: VERSION, settings: S.settings, needs: S.needs, stats: S.stats, at: now, display: S.display?.id, props: packProps() })); } catch (e) {}
+}
+// Bowls and toys: what lies about is saved with where it is across the overlay, and put back on the floor at the next start.
+const KEPT = ['food', 'water', 'bed', 'ball', 'squeaker', 'rope', 'snake'];
+let kept = null, waiting = [];                 // the live list of props (world.js); saved ones not put back yet
+export function keepProps(list) { kept = list; }
+const kind = (p) => p.type === 'rope' && p.snake ? 'snake' : p.type;
+function packProps() {
+  const out = [];
+  for (const p of kept || []) {
+    const t = kind(p); if (p.gone || !KEPT.includes(t) || out.some(q => q.type === t)) continue;
+    const x = p.pts ? p.pts[0] : p.x;
+    if (Number.isFinite(x)) out.push({ type: t, fx: +clamp(x / Wm(), 0, 1).toFixed(4), ...(t === 'food' || t === 'water' ? { amount: +(+p.amount || 0).toFixed(2) } : {}) });
+  }
+  for (const q of waiting) if (!out.some(o => o.type === q.type)) out.push(q);
+  return out;
+}
+function cleanProps(list) {
+  const out = [];
+  for (const q of Array.isArray(list) ? list : []) if (q && KEPT.includes(q.type) && Number.isFinite(q.fx) && !out.some(o => o.type === q.type)) out.push({ type: q.type, fx: clamp(q.fx, 0, 1), ...(q.amount !== undefined ? { amount: num(0, 1)(q.amount, 1) } : {}) });
+  return out;
+}
+// put the saved things back; call once, when she is loaded and the overlay has its size. W: world.js
+export function restoreProps(W) {
+  const list = waiting; waiting = [];
+  for (const q of list) {
+    if (W.find(q.type)) continue;
+    const bowl = q.type === 'food' || q.type === 'water' || q.type === 'bed', m = Math.min(bowl ? 0.15 : 0.3, Wm() / 2);
+    const x = clamp(q.fx * Wm(), m, Wm() - m), y = bowl ? 0 : 0.04;
+    const p = W.spawn(q.type === 'snake' ? 'rope' : q.type, x, y, bowl ? -0.05 : 0, { surf: 'floor', ...(q.type === 'snake' ? { snake: true } : {}) });
+    if (q.type === 'food') W.setKibble(p, q.amount ?? 1); else if (q.type === 'water') W.setWater(p, q.amount ?? 1);
+  }
+  return list.length;
 }
 // needs: 1 = content, 0 = wants it a lot. Rates per hour.
 export function decayNeeds(sec, away) {
